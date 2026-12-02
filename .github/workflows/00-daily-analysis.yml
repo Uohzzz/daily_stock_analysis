@@ -37,9 +37,9 @@ concurrency:
   group: stock-analysis
   cancel-in-progress: false
 
-# 权限：检出代码需要 contents: read；防重复步骤查询运行记录需要 actions: read
+# 权限：检出代码与「保存报告到仓库」步骤提交报告需要 contents: write；防重复步骤查询运行记录与产物需要 actions: read
 permissions:
-  contents: read
+  contents: write
   actions: read
 
 jobs:
@@ -52,7 +52,7 @@ jobs:
     timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '30') }}
 
     steps:
-      - name: 防重复检查（12 小时内已有成功运行则跳过）
+      - name: 防重复检查（12 小时内已有真正产出报告的成功运行则跳过）
         id: dedupe
         env:
           GH_TOKEN: ${{ github.token }}
@@ -62,16 +62,38 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # 判定标准（2026-12-02 修正）：只认「真正产出过报告」的运行。
+          # 旧逻辑把任何 conclusion=success 的运行都算数，而被防重复跳过的运行
+          # 本身也以 success 结束、又不产出报告，会把后续运行一路连环跳过
+          # （2026-12-01 全天运行即如此被跳过、当日无报告）。
+          # 被跳过的运行不会上传 analysis-reports 产物，故以产物存在性为准。
+          API="https://api.github.com/repos/${{ github.repository }}"
           CUTOFF=$(date -u -d '12 hours ago' +%Y-%m-%dT%H:%M:%SZ)
-          COUNT=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/actions/workflows/00-daily-analysis.yml/runs?per_page=20" | jq --argjson self ${{ github.run_id }} --arg cutoff "$CUTOFF" '[.workflow_runs[] | select(.id != $self) | select((.conclusion == "success" and .updated_at > $cutoff) or (.status == "in_progress"))] | length' 2>/dev/null || echo 0)
-          if ! [[ "$COUNT" =~ ^[0-9]+$ ]]; then COUNT=0; fi
-          if [ "$COUNT" -gt 0 ]; then
+          RUNS=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$API/actions/workflows/00-daily-analysis.yml/runs?per_page=20")
+          ACTIVE=$(echo "$RUNS" | jq --argjson self ${{ github.run_id }} '[.workflow_runs[] | select(.id != $self) | select(.status == "in_progress" or .status == "queued")] | length' 2>/dev/null || echo 0)
+          if ! [[ "$ACTIVE" =~ ^[0-9]+$ ]]; then ACTIVE=0; fi
+          if [ "$ACTIVE" -gt 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "12 小时内已有成功运行或有运行进行中，本次定时/兜底运行跳过，避免重复分析"
+            echo "已有运行进行中或排队中，本次跳过，避免并发重复分析"
+            exit 0
+          fi
+          DONE=0
+          for RID in $(echo "$RUNS" | jq -r --argjson self ${{ github.run_id }} --arg cutoff "$CUTOFF" '.workflow_runs[] | select(.id != $self) | select(.conclusion == "success" and .updated_at > $cutoff) | .id' 2>/dev/null); do
+            HAS=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$API/actions/runs/$RID/artifacts?per_page=100" | jq '[.artifacts[] | select(.name | startswith("analysis-reports-"))] | length' 2>/dev/null || echo 0)
+            if [[ "$HAS" =~ ^[0-9]+$ ]] && [ "$HAS" -gt 0 ]; then
+              DONE=1
+              echo "运行 $RID 在 12 小时内成功且已产出报告产物"
+              break
+            fi
+          done
+          if [ "$DONE" = "1" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "12 小时内已有产出报告的成功运行，本次跳过，避免重复分析"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "未发现近期成功运行，继续执行"
+            echo "未发现已产出报告的近期成功运行，继续执行"
           fi
+
       - name: 随机延迟（避免固定时间访问）
         if: steps.dedupe.outputs.skip != 'true'
         run: sleep $((RANDOM % 60))  # 随机延迟0-60秒启动
@@ -613,6 +635,35 @@ jobs:
             reports/
             logs/
           retention-days: 30
+
+      - name: 保存报告到仓库（供看板同步直读）
+        if: steps.dedupe.outputs.skip != 'true'
+        run: |
+          if [ ! -d reports ] || [ -z "$(ls -A reports 2>/dev/null)" ]; then
+            echo "无报告文件，跳过存仓库"
+            exit 0
+          fi
+          REPORT_DATE=$(TZ='Asia/Shanghai' date +%F)
+          DEST="daily-reports/$REPORT_DATE"
+          mkdir -p "$DEST"
+          cp -r reports/. "$DEST"/
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "$DEST"
+          if git diff --cached --quiet; then
+            echo "仓库中已有当日报告，无需提交"
+            exit 0
+          fi
+          git commit -m "daily report $REPORT_DATE (run ${{ github.run_number }})"
+          for i in 1 2; do
+            if git push origin HEAD:main; then
+              echo "✅ 当日报告已存入仓库 $DEST"
+              exit 0
+            fi
+            echo "推送失败，同步主分支后重试（$i/2）"
+            git pull --rebase origin main || true
+          done
+          echo "::warning::报告存仓库失败，看板同步将回退到产物下载路径"
 
       - name: 显示运行结果
         if: always() && steps.dedupe.outputs.skip != 'true'
